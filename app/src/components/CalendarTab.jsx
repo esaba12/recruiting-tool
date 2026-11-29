@@ -14,7 +14,7 @@ import EventsView from './events/EventsView.jsx'
 
 const OVERLAYS = [
   { key: 'events',       label: 'Events',       dot: 'bg-accent-600',  chipActive: 'bg-accent-600 text-on-accent border-accent-600' },
-  { key: 'followups',    label: 'Follow-ups',   dot: 'bg-accent-500',  chipActive: 'bg-accent-600 text-on-accent border-accent-600' },
+  { key: 'followups',    label: 'Follow-ups',   dot: 'bg-ink-500',     chipActive: 'bg-ink-700 text-on-fill border-ink-700' },
   { key: 'applications', label: 'Applications', dot: 'bg-success-500', chipActive: 'bg-success-500 text-on-fill border-success-500' },
 ]
 
