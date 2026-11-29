@@ -148,7 +148,9 @@ export function discoveryScore(person, profile = DEFAULT_PROFILE, existingContac
       reasons.push(`Adds a new angle (${roleCategoryLabel(category)})`)
     } else {
       score -= 1
-      reasons.push(`You already know a ${roleCategoryLabel(category)} here`)
+      const label = roleCategoryLabel(category)
+      reasons.push(category === 'other' ? 'You already know someone here'
+        : `You already know ${/^[AEIOU]/.test(label) ? 'an' : 'a'} ${label} here`)
     }
   }
 

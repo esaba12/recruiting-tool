@@ -90,6 +90,11 @@ export function isUntriaged(a) {
   return (a.triage === 'Needs Review' && a.stage === 'Wishlist') || a.triage === 'Pass'
 }
 
+// What Pipeline's "Active" filter lists, and what the sidebar's Pipeline badge counts.
+export function isActiveApp(a) {
+  return !TERMINAL_STAGES.includes(a.stage) && !isUntriaged(a)
+}
+
 // An active application with no stage movement in 14+ days — the single source of truth
 // for "stale," previously computed identically-but-independently across several components
 // before being consolidated here.
