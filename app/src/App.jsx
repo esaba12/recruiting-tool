@@ -9,7 +9,7 @@ import useEventCalendarSync from './lib/useEventCalendarSync.js'
 import { useTargetCompanies } from './lib/useTargetCompanies.js'
 import LoginPage from './components/LoginPage.jsx'
 import LandingPage from './components/LandingPage.jsx'
-import { EmptyState } from './shared.jsx'
+import { EmptyState, isActiveApp } from './shared.jsx'
 import AppShell from './components/layout/AppShell.jsx'
 import SidePanel from './components/ui/SidePanel.jsx'
 import ContactPanelBody from './components/panels/ContactPanelBody.jsx'
@@ -402,7 +402,7 @@ function AppInner() {
     return () => window.removeEventListener('rec:data-changed', onChanged)
   }, [])
 
-  const activeApps = apps.filter(a => !['Rejected','Accepted'].includes(a.stage))
+  const activeApps = apps.filter(isActiveApp)
   const todayCount = todayAttention.openCount
 
   const inboxUnread = useMemo(
@@ -553,7 +553,7 @@ function DemoAppInner() {
     setContacts(await fetchContacts())
   }
 
-  const activeApps = apps.filter(a => !['Rejected', 'Accepted'].includes(a.stage))
+  const activeApps = apps.filter(isActiveApp)
   const todayCount = todayAttention.openCount
   const inboxUnread = buildThreads({ interactions }).filter(t => t.unread).length
   const counts = { inbox: inboxUnread || null, network: contacts.length, pipeline: activeApps.length, today: todayCount > 0 ? todayCount : null }

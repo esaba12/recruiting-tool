@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react'
 import { archiveApplication, updateApplicationTriage } from '../db.js'
-import { STAGE_ORDER, STAGE_COLOR, TERMINAL_STAGES, daysSince, daysBetween, fmt, Badge, EmptyState, isUntriaged, findDuplicateGroups } from '../shared.jsx'
+import { STAGE_ORDER, STAGE_COLOR, TERMINAL_STAGES, daysSince, daysBetween, fmt, Badge, EmptyState, isUntriaged, isActiveApp, findDuplicateGroups } from '../shared.jsx'
 import { BUCKET_TO_TRIAGE } from './jobBoards/helpers.js'
 import { companyCoverage } from '../lib/networkCoverage.js'
 import SidePanel from './ui/SidePanel.jsx'
@@ -112,7 +112,7 @@ export default function ApplicationsView({ apps, contacts = [], interactions = [
 
   const filtered = apps
     .filter(a => {
-      if (filter === 'active' && (TERMINAL_STAGES.includes(a.stage) || isUntriaged(a))) return false
+      if (filter === 'active' && !isActiveApp(a)) return false
       if (filter === 'review' && !(a.triage === 'Needs Review' && a.stage === 'Wishlist')) return false
       if (search) {
         const q = search.toLowerCase()
