@@ -1,5 +1,6 @@
+import { belongsToCycle, INITIAL_CYCLE, RECRUITING_CYCLE_KEY } from './lib/recruitingCycle.js'
 import { useState, useEffect, useRef, useMemo, useCallback, lazy, Suspense } from 'react'
-import { fetchContacts, fetchApplications, fetchInteractions, fetchCalls, fetchContactRelationships, fetchActionItems, setDemoData } from './db.js'
+import { fetchContacts, fetchApplications, fetchInteractions, fetchCalls, fetchContactRelationships, fetchActionItems, getUserSetting, setUserSetting, setDemoData } from './db.js'
 import { researchOaDeadlines } from './lib/oaResearch.js'
 import { useAuth } from './lib/AuthContext.jsx'
 import useApplicationsLive from './lib/useApplicationsLive.js'
@@ -296,6 +297,9 @@ function AppInner() {
   }
   const [contacts, setContacts] = useState([])
   const [apps, setApps]         = useState([])
+  const [cycle, setCycle] = useState(INITIAL_CYCLE)
+  const cycleApps = useMemo(() => apps.filter(app => belongsToCycle(app.createdTime, cycle)), [apps, cycle])
+  const currentApps = cycle.endedAt ? NO_APPLICATIONS : cycleApps
   const [interactions, setInteractions] = useState([])
   const [calls, setCalls]       = useState([])
   const [contactRelationships, setContactRelationships] = useState([])
@@ -332,7 +336,13 @@ function AppInner() {
   // relevance-high events, reconciles Google-side deletes; exposes push/unpush to the UI.
   const eventCalendarSync = useEventCalendarSync({ pool: eventPool, enabled: !!profile?.school_id })
   // Today's lists, layout and snoozes, shared by Today and the sidebar badge (v1.5 spec 02).
-  const todayAttention = useTodayAttention({ contacts, apps, interactions, actionItems, eventPool, profile })
+  const currentItems = useMemo(() => cycle.endedAt ? [] : actionItems.filter(item => belongsToCycle(item.createdAt, cycle)), [actionItems, cycle])
+  const todayAttention = useTodayAttention({ contacts, apps: currentApps, interactions, actionItems: currentItems, eventPool, profile })
+
+  async function saveCycle(next) {
+    await setUserSetting(RECRUITING_CYCLE_KEY, next)
+    setCycle(next)
+  }
   usePrefetchTabs(!loading)
 
   // Only the first load shows the full-screen loading state. Later refreshes (a row's
@@ -343,12 +353,13 @@ function AppInner() {
     if (loadedOnceRef.current) setRefreshing(true); else setLoading(true)
     setError(null)
     try {
-      const [c, a, i, cl, cr, ai] = await Promise.all([
+      const [c, a, i, cl, cr, ai, savedCycle] = await Promise.all([
         fetchContacts(), fetchApplications(), fetchInteractions(), fetchCalls(), fetchContactRelationships(),
-        fetchActionItems(),
+        fetchActionItems(), getUserSetting(RECRUITING_CYCLE_KEY),
       ])
       setContacts(c); setApps(a); setInteractions(i); setCalls(cl); setContactRelationships(cr)
       setActionItems(ai)
+      setCycle(savedCycle || INITIAL_CYCLE)
       setLastLoaded(new Date().toLocaleTimeString())
     } catch (e) { setError(e.message) }
     finally { loadedOnceRef.current = true; setLoading(false); setRefreshing(false) }
@@ -364,14 +375,14 @@ function AppInner() {
   const oaResearchRunningRef = useRef(false)
   const oaKeysReady = useKeysReady('ai', 'exa')
   useEffect(() => {
-    if (loading || !oaKeysReady || oaResearchRunningRef.current) return
+    if (loading || cycle.endedAt || !oaKeysReady || oaResearchRunningRef.current) return
     oaResearchRunningRef.current = true
-    researchOaDeadlines(apps)
+    researchOaDeadlines(cycleApps)
       .then(count => { if (count > 0) load() })
       .catch(() => { /* fail-soft — OA due dates just stay unresolved until next load */ })
       .finally(() => { oaResearchRunningRef.current = false })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apps, oaKeysReady])
+  }, [cycleApps, cycle.endedAt, oaKeysReady])
 
   // Narrower than load() on purpose: doesn't touch `loading`, which gates whether
   // NetworkTab (and the open record panel it may have open) is even mounted —
@@ -402,7 +413,7 @@ function AppInner() {
     return () => window.removeEventListener('rec:data-changed', onChanged)
   }, [])
 
-  const activeApps = apps.filter(a => !['Rejected','Accepted'].includes(a.stage))
+  const activeApps = currentApps.filter(a => !['Rejected','Accepted'].includes(a.stage))
   const todayCount = todayAttention.openCount
 
   const inboxUnread = useMemo(
@@ -440,17 +451,20 @@ function AppInner() {
           onRefreshRelationships={refreshContactRelationships} initialPeopleFocus={growFocusCompany} />
       )}
       {!loading && tab === 'pipeline' && (
-        <PipelineTab apps={apps} contacts={contacts} interactions={interactions} relationships={contactRelationships} onRefresh={load}
-          onFindPeople={goFindPeople} onRefreshRelationships={refreshContactRelationships} onRefreshApps={refreshApps} onImported={refreshApps} views={pipelineViewsFor(profile)} />
+        <CyclePipeline key={cycle.startedAt} cycle={cycle} cycleApps={cycleApps} apps={apps}
+          contacts={contacts} interactions={interactions} relationships={contactRelationships} onRefresh={load}
+          onFindPeople={goFindPeople} onRefreshRelationships={refreshContactRelationships}
+          onRefreshApps={refreshApps} views={pipelineViewsFor(profile)} />
       )}
-      {!loading && tab === 'today'    && <TodayTab attention={todayAttention} contacts={contacts} apps={apps} interactions={interactions} relationships={contactRelationships} onOpenPrep={openPrep} onFindPeople={goFindPeople} onRefresh={load} onRefreshRelationships={refreshContactRelationships} eventPool={eventPool} onOpenEvents={() => setTab('calendar')} />}
+      {!loading && tab === 'today' && <CycleSummary cycle={cycle} onManage={() => setTab('settings')} />}
+      {!loading && tab === 'today'    && <TodayTab attention={todayAttention} contacts={contacts} apps={currentApps} interactions={interactions} relationships={contactRelationships} onOpenPrep={openPrep} onFindPeople={goFindPeople} onRefresh={load} onRefreshRelationships={refreshContactRelationships} eventPool={eventPool} onOpenEvents={() => setTab('calendar')} />}
       {!loading && tab === 'inbox'    && (
         <InboxTab contacts={contacts} apps={apps} interactions={interactions} actionItems={actionItems} onRefresh={load} />
       )}
       {!loading && tab === 'learn'    && <LearnTab learning={learning} apps={apps} profile={profile} focusCompany={learnFocus} />}
       {!loading && tab === 'calendar' && <CalendarTab contacts={contacts} apps={apps} interactions={interactions} calls={calls} onRefresh={load} eventPool={eventPool} eventCalendarSync={eventCalendarSync} onRefreshContacts={refreshContacts} />}
       {tab === 'settings' && (
-        <SettingsTab onDone={leaveSettings}
+        <SettingsTab onDone={leaveSettings} cycle={cycle} cycleApps={cycleApps} onSaveCycle={saveCycle}
           returnLabel={NAV_ITEMS.find(i => i.id === settingsReturnTab)?.label || 'Today'} />
       )}
       </Suspense>
@@ -504,6 +518,48 @@ function DemoApp() {
   return <DemoAppInner />
 }
 
+const NO_APPLICATIONS = []
+
+function CyclePipeline({ apps, cycle, cycleApps, onRefreshApps, ...props }) {
+  const [historyIndex, setHistoryIndex] = useState('')
+  const viewedCycle = cycle.history[historyIndex]
+  const selectedApps = historyIndex === 'all' ? apps : viewedCycle
+    ? apps.filter(app => belongsToCycle(app.createdTime, viewedCycle))
+    : cycleApps
+  return (
+    <>
+      {!!cycle.history.length && (
+        <label className="flex items-center gap-2 px-4 pt-3 text-xs text-ink-500">
+          Recruiting cycle
+          <select className="rounded-lg border border-ink-100 bg-surface p-1.5 text-ink-900"
+            value={historyIndex} onChange={event => setHistoryIndex(event.target.value)}>
+            <option value="">{cycle.endedAt ? 'Most recent cycle (ended)' : 'Current cycle'}</option>
+            <option value="all">All applications</option>
+            {cycle.history.map((entry, index) => (
+              <option key={entry.endedAt} value={index}>
+                Ended {new Date(entry.endedAt).toLocaleDateString()}{entry.accepted ? ` · ${entry.accepted.company}` : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <PipelineTab {...props} apps={selectedApps} jobBoardApps={apps} onRefreshApps={onRefreshApps} onImported={onRefreshApps} />
+    </>
+  )
+}
+
+function CycleSummary({ cycle, onManage }) {
+  if (!cycle.endedAt && !cycle.reminder) return null
+  const dueDate = cycle.reminder?.dueDate
+  return (
+    <div className="mx-4 mt-4 space-y-1 rounded-lg border border-ink-100 bg-surface p-3 text-sm text-ink-700">
+      {cycle.endedAt && <p>Recruiting cycle ended{cycle.accepted ? ` · Accepted ${cycle.accepted.company}` : ''}.</p>}
+      {cycle.reminder && <p>Onboarding reminder · {cycle.reminder.text}{dueDate ? ` · Due ${new Date(dueDate + 'T12:00:00').toLocaleDateString()}` : ''}</p>}
+      <button className="text-xs text-accent-700 underline" onClick={onManage}>Manage recruiting cycle</button>
+    </div>
+  )
+}
+
 // The demo has no email action items; a stable [] keeps useTodayAttention's memo warm.
 const NO_ACTION_ITEMS = []
 
@@ -515,6 +571,9 @@ function DemoAppInner() {
   const goFindPeople = company => { setGrowFocusCompany({ company, ts: Date.now() }); setTab('grow') }
   const [contacts, setContacts] = useState([])
   const [apps, setApps] = useState([])
+  const [cycle, setCycle] = useState(INITIAL_CYCLE)
+  const cycleApps = useMemo(() => apps.filter(app => belongsToCycle(app.createdTime, cycle)), [apps, cycle])
+  const currentApps = cycle.endedAt ? NO_APPLICATIONS : cycleApps
   const [interactions, setInteractions] = useState([])
   const [contactRelationships, setContactRelationships] = useState([])
   const [learnFocus, setLearnFocus] = useState(null)
@@ -524,7 +583,7 @@ function DemoAppInner() {
   // Recruiting events from demoData.js (db.js's demo branch). isDemo skips the AI
   // enrichment pass; there's no Google account, so no calendar sync hook.
   const eventPool = useRecruitingEvents({ enabled: true, isDemo: true, contacts, apps })
-  const todayAttention = useTodayAttention({ contacts, apps, interactions, actionItems: NO_ACTION_ITEMS, eventPool, profile: null })
+  const todayAttention = useTodayAttention({ contacts, apps: currentApps, interactions, actionItems: NO_ACTION_ITEMS, eventPool, profile: null })
   usePrefetchTabs(!loading)
 
   useEffect(() => { load() }, [])
@@ -553,7 +612,7 @@ function DemoAppInner() {
     setContacts(await fetchContacts())
   }
 
-  const activeApps = apps.filter(a => !['Rejected', 'Accepted'].includes(a.stage))
+  const activeApps = currentApps.filter(a => !['Rejected', 'Accepted'].includes(a.stage))
   const todayCount = todayAttention.openCount
   const inboxUnread = buildThreads({ interactions }).filter(t => t.unread).length
   const counts = { inbox: inboxUnread || null, network: contacts.length, pipeline: activeApps.length, today: todayCount > 0 ? todayCount : null }
@@ -578,11 +637,13 @@ function DemoAppInner() {
           onRefreshRelationships={refreshContactRelationships} initialPeopleFocus={growFocusCompany} />
       )}
       {!loading && tab === 'pipeline' && (
-        <PipelineTab apps={apps} contacts={contacts} interactions={interactions} relationships={contactRelationships} onRefresh={load}
-          onFindPeople={goFindPeople} onRefreshRelationships={refreshContactRelationships} onRefreshApps={refreshApps} onImported={refreshApps} />
+        <CyclePipeline key={cycle.startedAt} cycle={cycle} cycleApps={cycleApps} apps={apps}
+          contacts={contacts} interactions={interactions} relationships={contactRelationships} onRefresh={load}
+          onFindPeople={goFindPeople} onRefreshRelationships={refreshContactRelationships} onRefreshApps={refreshApps} />
       )}
+      {!loading && tab === 'today' && <CycleSummary cycle={cycle} onManage={() => setTab('settings')} />}
       {!loading && tab === 'today' && (
-        <TodayTab attention={todayAttention} contacts={contacts} apps={apps} interactions={interactions} relationships={contactRelationships}
+        <TodayTab attention={todayAttention} contacts={contacts} apps={currentApps} interactions={interactions} relationships={contactRelationships}
           onOpenPrep={openPrep} onFindPeople={goFindPeople} onRefresh={load} onRefreshRelationships={refreshContactRelationships} isDemoMode
           eventPool={eventPool} onOpenEvents={() => setTab('calendar')} />
       )}
@@ -594,7 +655,7 @@ function DemoAppInner() {
       )}
       {!loading && tab === 'learn' && <LearnTab learning={learning} apps={apps} isDemoMode focusCompany={learnFocus} />}
       {tab === 'settings' && (
-        <SettingsTab demoMode onDone={() => setTab(settingsReturnTab)}
+        <SettingsTab demoMode cycle={cycle} cycleApps={cycleApps} onSaveCycle={setCycle} onDone={() => setTab(settingsReturnTab)}
           returnLabel={NAV_ITEMS.find(i => i.id === settingsReturnTab)?.label || 'Today'} />
       )}
       </Suspense>

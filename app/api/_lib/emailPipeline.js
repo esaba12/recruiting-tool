@@ -1,3 +1,5 @@
+import { belongsToCycle, INITIAL_CYCLE } from '../../src/lib/recruitingCycle.js'
+import { recruitingCycleFor, sinceCycleStart } from './recruitingCycle.js'
 // Multi-tenant port of scripts/email-pipeline.js (Google Apps Script) — same discovery
 // queries, same networking-aware classification prompt, same upsert/dedup logic, just a
 // different transport: Gmail REST API instead of GmailApp, @supabase/supabase-js instead of
@@ -33,9 +35,10 @@ const CURSOR_OVERLAP_MS = 60 * 60 * 1000
 // Per connection per run, so one big first scan can't starve every other mailbox.
 export const MAX_CLASSIFIED_PER_RUN = 40
 
-export function scanQueries(cursor) {
-  if (!cursor) return { inbox: INBOX_SCAN_QUERY, sent: SENT_SCAN_QUERY }
-  const after = ` after:${Math.floor((new Date(cursor).getTime() - CURSOR_OVERLAP_MS) / 1000)}`
+export function scanQueries(cursor, startedAt) {
+  if (!cursor && !startedAt) return { inbox: INBOX_SCAN_QUERY, sent: SENT_SCAN_QUERY }
+  const cutoff = Math.max(cursor ? Date.parse(cursor) - CURSOR_OVERLAP_MS : 0, startedAt ? Date.parse(startedAt) - 1000 : 0)
+  const after = ` after:${Math.floor(cutoff / 1000)}`
   return { inbox: INBOX_SCAN_QUERY + after, sent: SENT_SCAN_QUERY + after }
 }
 
@@ -54,7 +57,7 @@ export function orderConnections(connections) {
 
 // Runs processThread over threadIds (newest first, Gmail's search order) until the deadline
 // or the classification cap. processThread resolves to 'unchanged' | 'classified' | 'failed' |
-// 'rate_limited';
+// 'rate_limited' | 'cycle_changed';
 // only 'classified' counts against the cap, since unchanged threads are a cheap fetch.
 export async function runThreadBudget(threadIds, processThread, { deadline, maxClassified = MAX_CLASSIFIED_PER_RUN, now = Date.now }) {
   let classified = 0, failed = 0
@@ -65,6 +68,7 @@ export async function runThreadBudget(threadIds, processThread, { deadline, maxC
     const outcome = await processThread(threadIds[i])
     // Out of Gmail quota even after backing off: stop this mailbox for now. Partial keeps the
     // cursor, so the rest (this thread included) is picked up next tick, not counted as failed.
+    if (outcome === 'cycle_changed') return { classified, failed, partial: true }
     if (outcome === 'rate_limited') return { classified, failed, partial: true, rateLimited: true }
     if (outcome === 'classified') classified++
     else if (outcome === 'failed') failed++
@@ -471,6 +475,10 @@ coffee-chat or informational-interview thread, a referral offer, or general rela
 "let's stay in touch" mail. Neither category is more important than the other — a purely
 networking email with no job attached is just as relevant as a formal application update.
 
+Use OFFER when the sender extends an offer or changes its decision deadline. Routine
+paperwork, onboarding, reminders about a previously stated deadline, and quoted offer
+language in an older reply are not new offers. Treat them as follow-up when relevant.
+
 Analyze this email. Return ONLY valid JSON — no explanation, no markdown.
 
 If genuinely unrelated to the candidate's job search or professional network (personal mail,
@@ -773,7 +781,7 @@ export function offerContext(data, existing, props) {
   return { already: true, deadline, deadlineChanged: !!props.offer_deadline && props.offer_deadline !== existing.offer_deadline }
 }
 
-async function upsertApplication(db, userId, data, { timeZone }) {
+async function upsertApplication(db, userId, data, { timeZone, cycle }) {
   const today = new Date().toISOString().slice(0, 10)
   const stageMap = {
     APPLICATION_CONFIRMATION: 'Applied',
@@ -789,10 +797,12 @@ async function upsertApplication(db, userId, data, { timeZone }) {
   const company = (data.company || '').trim()
   if (!company) return null
   // ilike treats % and _ as wildcards; escape them so the prefilter stays a plain substring.
-  const { data: fetched } = await db.from('applications')
+  const query = db.from('applications')
     .select('id,company,role,stage,referred_by_id,oa_completed,oa_link,oa_due_date,oa_due_at,interview_at,interview_time_known,interview_link,offer_deadline')
     .eq('user_id', userId).ilike('company', `%${company.replace(/[\\%_]/g, '\\$&')}%`).eq('archived', false)
+  const { data: fetched, error: fetchError } = await sinceCycleStart(query, cycle)
     .order('created_at', { ascending: false }).limit(50)
+  if (fetchError) throw fetchError
   const rows = (fetched || []).filter(r => matchesCompany(r.company, company))
   if (data.type === 'OA_COMPLETED') {
     // Never creates or moves an application: it only closes an OA that's open. null = nothing changed.
@@ -818,7 +828,8 @@ async function upsertApplication(db, userId, data, { timeZone }) {
 
   if (existing) {
     if (change.stage) props.stage = change.stage
-    await db.from('applications').update(props).eq('id', existing.id)
+    const { error } = await db.from('applications').update(props).eq('id', existing.id)
+    if (error) throw error
     return { id: existing.id, ambiguous, role: existing.role || null, offer: offerContext(data, existing, props) }
   }
   const { data: created } = await db.from('applications').insert({
@@ -904,7 +915,7 @@ export async function logThreadMessages(db, userId, newMessages, { contactId, th
 }
 
 // ── Entry point — scans one connected Gmail mailbox, returns updated thread_progress ────
-export async function scanGmailConnection(connection, { deadline } = {}) {
+export async function scanGmailConnection(connection, { deadline, cycle = INITIAL_CYCLE } = {}) {
   const scanStartedAt = new Date().toISOString()
   const db = supabaseAdmin()
   const userId = connection.user_id
@@ -935,7 +946,7 @@ export async function scanGmailConnection(connection, { deadline } = {}) {
   const refreshToken = decrypt(connection.refresh_token_ciphertext)
   const accessToken = await mintAccessToken(refreshToken)
 
-  const queries = scanQueries(connection.scan_cursor)
+  const queries = scanQueries(connection.scan_cursor, cycle.startedAt)
   const [inboxIds, sentIds] = await Promise.all([
     searchMessageIds(accessToken, queries.inbox, SEARCH_CAP),
     searchMessageIds(accessToken, queries.sent, SEARCH_CAP),
@@ -956,6 +967,7 @@ export async function scanGmailConnection(connection, { deadline } = {}) {
       if (messages.length <= seen) return 'unchanged'
 
       const msg = messages[messages.length - 1]
+      if (!belongsToCycle(msg.date, cycle)) return 'unchanged'
       const invite = await loadInvite(accessToken, msg, deadline)
       const meetingLink = inviteMeetingLink(invite) || extractMeetingLink(msg.plainBody)
 
@@ -982,6 +994,9 @@ export async function scanGmailConnection(connection, { deadline } = {}) {
         profile,
       })
 
+      const latestCycle = await recruitingCycleFor(db, userId)
+      if (latestCycle.endedAt || latestCycle.startedAt !== cycle.startedAt) return 'cycle_changed'
+
       const counterpart = findCounterpartAddress(messages, myEmail)
       const fromMe = parseAddress(msg.from)?.email === myEmail
       const sentDay = msg.date.toISOString().slice(0, 10)
@@ -1000,7 +1015,7 @@ export async function scanGmailConnection(connection, { deadline } = {}) {
       // before the contact and the Inbox row are written.
       let placed = null
       if (['APPLICATION_CONFIRMATION', 'OA_INVITE', 'OA_COMPLETED', 'INTERVIEW_INVITE', 'OFFER', 'REJECTION'].includes(data.type)) {
-        placed = await upsertApplication(db, userId, data, { timeZone })
+        placed = await upsertApplication(db, userId, data, { timeZone, cycle })
       }
       const applicationId = placed?.id || null
       if (unplacedInterview(data, applicationId, data.contact_email)) {
@@ -1037,18 +1052,23 @@ export async function scanGmailConnection(connection, { deadline } = {}) {
         })
       }
 
-      await logThreadMessages(db, userId, messages.slice(seen), {
+      await logThreadMessages(db, userId, messages.slice(seen).filter(message => belongsToCycle(message.date, cycle)), {
         contactId, threadId, myEmail, meetingLink: data.meeting_link, category: data.type,
         interviewAt: data.type === 'INTERVIEW_INVITE' && applicationId ? interviewLine(invite) : null,
       })
 
-      threadProgress[threadId] = messages.length
       // Last, so a thread that fails above (and is retried next tick) never pushes twice.
       // OA_COMPLETED that closed nothing (no open OA at that company) changed nothing, so no push.
       const unmatchedProgress = !applicationId && ['INTERVIEW_INVITE', 'OFFER', 'OA_COMPLETED'].includes(data.type)
       const offer = placed?.offer && { ...placed.offer, today: localDate(new Date(), timeZone) }
       const push = isFreshEnoughToPush(msg.date) && !unmatchedProgress ? statusPush(data, { offer }) : null
-      if (push) pushes.push(push)
+      if (push) {
+        const alertKey = data.type === 'OFFER'
+          ? (offer?.already ? `offer-deadline:${applicationId}:${offer.deadline}` : `offer:${applicationId}`)
+          : null
+        pushes.push({ ...push, alertKey, cycleStartedAt: cycle.startedAt })
+      }
+      threadProgress[threadId] = messages.length
       return 'classified'
     } catch (e) {
       if (e.rateLimited) {

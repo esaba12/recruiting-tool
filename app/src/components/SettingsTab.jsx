@@ -1,3 +1,4 @@
+import RecruitingCycleSettings from './RecruitingCycleSettings.jsx'
 import { useState, useEffect, useCallback } from 'react'
 import { useAuth } from '../lib/AuthContext.jsx'
 import { authHeader, supabase } from '../lib/supabaseClient.js'
@@ -31,7 +32,7 @@ const PUSH_SETTING_KEY = 'push_settings'
 
 // demoMode (App.jsx DemoApp): the same page over a sample profile and the demo's sample Gmail
 // connections. Nothing here can save or connect, so those controls are disabled.
-export default function SettingsTab({ onDone, returnLabel = 'Today', demoMode = false } = {}) {
+export default function SettingsTab({ onDone, returnLabel = 'Today', demoMode = false, cycle, cycleApps = [], onSaveCycle } = {}) {
   const auth = useAuth()
   const { refreshProfile, signOut, user } = auth
   const profile = demoMode ? getDemoData().DEMO_PROFILE : auth.profile
@@ -404,6 +405,8 @@ export default function SettingsTab({ onDone, returnLabel = 'Today', demoMode = 
         })}
       </section>
 
+      {cycle && <RecruitingCycleSettings cycle={cycle} apps={cycleApps} onSave={onSaveCycle} />}
+
       {/* Networking email accounts — any number of connected Gmail accounts, scanned
           periodically for recruiting/networking signals (contacts, applications, follow-up
           action items). See api/_lib/emailPipeline.js. */}
@@ -440,13 +443,13 @@ export default function SettingsTab({ onDone, returnLabel = 'Today', demoMode = 
             {connectingGmail === true ? 'Redirecting...' : '+ Connect another Gmail account'}
           </Button>
           {gmailConnections.length > 0 && (
-            <Button size="sm" variant="ghost" disabled={gmailScan.scanning || demoMode}
+            <Button size="sm" variant="ghost" disabled={gmailScan.scanning || demoMode || !!cycle?.endedAt}
               onClick={async () => { await scanGmailNow(); listGmailConnections().then(setGmailConnections).catch(() => {}) }}>
               {gmailScan.scanning ? 'Scanning…' : 'Scan now'}
             </Button>
           )}
           {gmailScan.error && <span className="text-[11px] text-danger-600">{gmailScan.error}</span>}
-          {!gmailScan.scanning && gmailScan.lastScan && (
+          {!cycle?.endedAt && !gmailScan.scanning && gmailScan.lastScan && (
             <span className="text-[11px] text-ink-400">
               Scanned {gmailScan.lastScan.results.reduce((n, r) => n + (r.scanned || 0), 0)} new threads
               {gmailScan.lastScan.results.some(r => r.skipped === 'cooldown' || r.skipped === 'in_progress') ? ' (some were skipped: scanned in the last 10 minutes or being scanned now)' : ''}

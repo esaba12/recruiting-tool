@@ -1,3 +1,4 @@
+import { claimRecruitingAlert, recruitingCycleFor, sinceCycleStart } from './recruitingCycle.js'
 // Push notifications for the serverless Gmail scan (v1.3 spec 08 item 1), ported from
 // scripts/email-pipeline.js (sendPush, buildStatusPush, flushUpdatePushes, sendScheduledDigest,
 // buildOaDigest, buildDailyRecap). Same three kinds of push, nothing else:
@@ -38,17 +39,16 @@ const OFFER_REMINDER_DAYS = 3
 
 // A second, third… email about an offer already recorded (paperwork, "any questions?", the
 // recruiter checking in) used to push "🎉 Offer" every time. Now it's quiet unless it tells you
-// something: the decision is close (a reminder) or the email set or moved the deadline.
+// something: the email set or moved the deadline. Scheduled digests handle reminders.
 // `offer` = { already, deadline, deadlineChanged, today } (today = the user's local date).
 function offerFollowUpPush(who, company, { deadline, deadlineChanged, today }) {
   const daysUntil = deadline && today ? Math.round((Date.parse(deadline) - Date.parse(today)) / 86400000) : null
-  if (daysUntil === null || daysUntil < 0) return null
+  if (!deadlineChanged || daysUntil === null || daysUntil < 0) return null
   if (daysUntil <= OFFER_REMINDER_DAYS) {
     const when = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil}d`
     return { title: `⏳ Offer deadline ${when} — ${who}`, message: `Follow-up from ${company}. Decide by ${deadline}.`, priority: daysUntil <= 1 ? 'urgent' : 'high', tags: ['hourglass'] }
   }
-  if (deadlineChanged) return { title: `📅 Offer deadline set — ${who}`, message: `Decide by ${deadline}.`, priority: 'default', tags: ['date'] }
-  return null
+  return { title: `📅 Offer deadline set — ${who}`, message: `Decide by ${deadline}.`, priority: 'default', tags: ['date'] }
 }
 
 export function statusPush(data, { offer } = {}) {
@@ -177,7 +177,13 @@ export function buildDigest({ slot, recap, oa, offers, interviews, updates = [],
 
 // What this tick should do for one user → { action: 'digest'|'updates'|'hold'|'none', queue, slot?, slotKey? }
 export function planPushes({ state = {}, newPushes = [], now = Date.now(), timeZone = DEFAULT_TIME_ZONE }) {
-  const queue = [...(state.queue || []), ...newPushes].slice(-PUSH_QUEUE_MAX)
+  const seen = new Set()
+  const queue = [...(state.queue || []), ...newPushes].filter(push => {
+    if (!push.alertKey) return true
+    if (seen.has(push.alertKey)) return false
+    seen.add(push.alertKey)
+    return true
+  }).slice(-PUSH_QUEUE_MAX)
   const { hour, date } = localClock(now, timeZone)
   const slot = digestSlot(hour)
   const slotKey = slot && `${date}_${slot}`
@@ -236,40 +242,43 @@ export async function pushSettingsFor(db, userId) {
   return validTopic(s?.ntfyTopic) ? { ntfyTopic: s.ntfyTopic, timeZone: s.timeZone || DEFAULT_TIME_ZONE } : null
 }
 
-async function openOffers(db, userId) {
-  const { data } = await db.from('applications').select('company, role, offer_deadline')
+async function openOffers(db, userId, cycle) {
+  const query = db.from('applications').select('company, role, offer_deadline')
     .eq('user_id', userId).eq('stage', 'Offer').not('offer_deadline', 'is', null).eq('archived', false)
     .order('offer_deadline', { ascending: true })
+  const { data } = await sinceCycleStart(query, cycle)
   return data || []
 }
 
-async function upcomingInterviewRows(db, userId, now) {
-  const { data } = await db.from('applications').select('company, role, interview_at, interview_time_known, interview_link')
+async function upcomingInterviewRows(db, userId, now, cycle) {
+  const query = db.from('applications').select('company, role, interview_at, interview_time_known, interview_link')
     .eq('user_id', userId).eq('archived', false).not('stage', 'in', '(Rejected,Accepted)')
     .gte('interview_at', new Date(now - 3600000).toISOString()).lte('interview_at', new Date(now + 36 * 3600000).toISOString())
+  const { data } = await sinceCycleStart(query, cycle)
   return data || []
 }
 
-async function openOas(db, userId) {
-  const { data } = await db.from('applications').select('company, role, oa_due_date, oa_due_at')
+async function openOas(db, userId, cycle) {
+  const query = db.from('applications').select('company, role, oa_due_date, oa_due_at')
     .eq('user_id', userId).not('oa_due_date', 'is', null).eq('oa_completed', false).eq('archived', false)
     .order('oa_due_date', { ascending: true })
+  const { data } = await sinceCycleStart(query, cycle)
   return data || []
 }
 
 // One standard-tier call (the user's provider, see llm.js) over the day's raw facts → { summary, todos }, also written to daily_recaps
 // for Today's recap card. Null when there's nothing to recap.
-async function dailyRecap(db, userId, llm, { now, today, fetch }) {
+async function dailyRecap(db, userId, llm, { now, today, fetch, cycle }) {
   const since = new Date(now - 86400000).toISOString()
   const cutoff = new Date(now - 60 * 86400000).toISOString().slice(0, 10)
   const q = (table, cols) => db.from(table).select(cols).eq('user_id', userId)
   const [contacts, newContacts, newApplications, openActionItems, interactions, oaDueSoon] = await Promise.all([
     q('contacts', 'id, name, company, status, follow_up_date').eq('archived', false),
     q('contacts', 'name, company').gte('created_at', since),
-    q('applications', 'company, role, stage').gte('created_at', since),
-    q('email_action_items', 'summary, priority, due_date').is('completed_at', null).is('dismissed_at', null),
+    sinceCycleStart(q('applications', 'company, role, stage').gte('created_at', since), cycle),
+    sinceCycleStart(q('email_action_items', 'summary, priority, due_date').is('completed_at', null).is('dismissed_at', null), cycle),
     q('interactions', 'contact_id, direction, date').in('type', ['Email', 'LinkedIn']).gte('date', cutoff).order('date', { ascending: false }),
-    openOas(db, userId).then(data => ({ data })),
+    openOas(db, userId, cycle).then(data => ({ data })),
   ].map(p => Promise.resolve(p).then(r => r.data || [])))
   const overdueFollowUps = contacts.filter(c => c.follow_up_date && c.follow_up_date < today && c.status !== '✅ Closed')
     .map(c => ({ name: c.name, company: c.company, followUpDate: c.follow_up_date }))
@@ -294,25 +303,54 @@ ${JSON.stringify(bundle)}`
 export async function runUserPushes(db, userId, newPushes, { llm, click, now = Date.now(), fetch = globalThis.fetch, sleep } = {}) {
   const settings = await pushSettingsFor(db, userId)
   if (!settings) return { skipped: 'no_topic' }
-  const state = (await getSetting(db, userId, 'push_state')) || {}
-  const plan = planPushes({ state, newPushes, now, timeZone: settings.timeZone })
-  const send = push => sendPush(settings.ntfyTopic, push, { fetch, sleep })
+  const cycle = await recruitingCycleFor(db, userId)
+  if (cycle.endedAt) {
+    const { date, hour } = localClock(now, settings.timeZone)
+    const reminder = cycle.reminder
+    if (!reminder?.dueDate || reminder.dueDate > date || isQuietHours(hour)) return { skipped: 'cycle_ended' }
+    if (!await claimRecruitingAlert(db, userId, `onboarding:${reminder.id}`)) return { skipped: 'cycle_ended' }
+    const sent = await sendPush(settings.ntfyTopic, {
+      title: 'Onboarding reminder', message: reminder.text, tags: ['date'], click,
+    }, { fetch, sleep })
+    return { action: 'onboarding_reminder', sent }
+  }
+  const stored = (await getSetting(db, userId, 'push_state')) || {}
+  const state = (stored.cycleStartedAt ?? null) === cycle.startedAt ? stored : {}
+  const currentPushes = newPushes.filter(push => (push.cycleStartedAt ?? null) === cycle.startedAt)
+  const plan = planPushes({ state, newPushes: currentPushes, now, timeZone: settings.timeZone })
+  const send = async push => {
+    const latest = await recruitingCycleFor(db, userId)
+    if (latest.endedAt || latest.startedAt !== cycle.startedAt) return false
+    return sendPush(settings.ntfyTopic, push, { fetch, sleep })
+  }
   let queue = plan.queue
   let sentSlots = state.sentSlots || {}
+  async function claimUpdates() {
+    const ready = []
+    for (const push of queue) {
+      if (!push.alertKey || await claimRecruitingAlert(db, userId, push.alertKey)) ready.push(push)
+    }
+    return ready
+  }
 
   if (plan.action === 'none') return { action: 'none' }
   if (plan.action === 'updates') {
-    if (await send(combineUpdates(queue))) queue = []
+    const ready = await claimUpdates()
+    if (!ready.length || await send(combineUpdates(ready))) queue = []
+    // An offer alert is claimed before sending to prevent a duplicate after an uncertain delivery.
+    queue = queue.filter(push => !push.alertKey)
   } else if (plan.action === 'digest') {
     const today = localClock(now, settings.timeZone).date
-    const oa = oaDigest(await openOas(db, userId), today, { timeZone: settings.timeZone })
-    const offers = offerDigest(await openOffers(db, userId), today)
-    const interviews = interviewDigest(await upcomingInterviewRows(db, userId, now), { now, timeZone: settings.timeZone })
+    const oa = oaDigest(await openOas(db, userId, cycle), today, { timeZone: settings.timeZone })
+    const offers = offerDigest(await openOffers(db, userId, cycle), today)
+    const interviews = interviewDigest(await upcomingInterviewRows(db, userId, now, cycle), { now, timeZone: settings.timeZone })
     let recap = null
     if (llm) {
-      try { recap = await dailyRecap(db, userId, llm, { now, today, fetch }) } catch (e) { console.error(e.message) }
+      try { recap = await dailyRecap(db, userId, llm, { now, today, fetch, cycle }) } catch (e) { console.error(e.message) }
     }
-    const push = buildDigest({ slot: plan.slot, recap, oa, offers, interviews, updates: queue, click })
+    const ready = await claimUpdates()
+    queue = queue.filter(update => !update.alertKey)
+    const push = buildDigest({ slot: plan.slot, recap, oa, offers, interviews, updates: ready, click })
     const sent = push ? await send(push) : true
     if (sent) {
       queue = []
@@ -320,6 +358,6 @@ export async function runUserPushes(db, userId, newPushes, { llm, click, now = D
       sentSlots = Object.fromEntries([...Object.entries(sentSlots), [plan.slotKey, true]].slice(-6))
     }
   }
-  await setSetting(db, userId, 'push_state', { queue, sentSlots })
+  await setSetting(db, userId, 'push_state', { queue, sentSlots, cycleStartedAt: cycle.startedAt })
   return { action: plan.action, queued: queue.length }
 }
