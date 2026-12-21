@@ -20,5 +20,13 @@
     "dotenv": "^17.4.2",
     "ws": "^8.21.1"
   },
-  "private": true
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/esaba12/recruiting-tool.git"
+  },
+  "bugs": {
+    "url": "https://github.com/esaba12/recruiting-tool/issues"
+  },
+  "homepage": "https://github.com/esaba12/recruiting-tool#readme"
 }
