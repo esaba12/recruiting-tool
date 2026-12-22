@@ -1,3 +1,4 @@
+import { recruitingCycleFor } from './_lib/recruitingCycle.js'
 // Consolidated Gmail networking-pipeline endpoint — folds what would otherwise be 4
 // separate files (oauth-start, oauth-callback, connect status/disconnect, scan) into one,
 // to stay under Vercel Hobby's 12-serverless-function cap. Routed by request shape, not a
@@ -154,9 +155,22 @@ async function handleScan(req, res) {
 async function scanConnections(db, connections, { deadline }) {
   const results = []
   const pushesByUser = new Map(connections.map(c => [c.user_id, []]))
+  const cycles = new Map()
   for (const conn of orderConnections(connections)) {
     if (Date.now() >= deadline - NEW_CONNECTION_MARGIN_MS) {
       results.push({ email: conn.connected_email, skipped: 'budget' })
+      continue
+    }
+    let cycle
+    try {
+      if (!cycles.has(conn.user_id)) cycles.set(conn.user_id, await recruitingCycleFor(db, conn.user_id))
+      cycle = cycles.get(conn.user_id)
+    } catch (e) {
+      results.push({ email: conn.connected_email, error: e.message })
+      continue
+    }
+    if (cycle.endedAt) {
+      results.push({ email: conn.connected_email, skipped: 'cycle_ended' })
       continue
     }
     const sinceLastMs = conn.last_scanned_at ? Date.now() - new Date(conn.last_scanned_at).getTime() : Infinity
@@ -174,7 +188,7 @@ async function scanConnections(db, connections, { deadline }) {
     // from the end, a 4-min scan made the next 10-min tick skip, so mailboxes ran every 20.
     const startedAt = new Date().toISOString()
     try {
-      const { threadProgress, scanned, failed, partial, cursor, skipped, rateLimited, pushes = [] } = await scanGmailConnection(conn, { deadline })
+      const { threadProgress, scanned, failed, partial, cursor, skipped, rateLimited, pushes = [] } = await scanGmailConnection(conn, { deadline, cycle })
       pushesByUser.get(conn.user_id).push(...pushes)
       // A mailbox skipped for want of an AI key wasn't scanned: leave last_scanned_at alone so
       // Settings and onboarding don't claim otherwise.

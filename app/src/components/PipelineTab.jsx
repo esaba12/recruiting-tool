@@ -12,7 +12,7 @@ import { PIPELINE_VIEWS } from './pipelineViews.js'
 // `load` function; the shell's signature defaults the Job Boards callback from the
 // Applications one so no new prop needs to be threaded from App.jsx.
 
-export default function PipelineTab({ apps, contacts = [], interactions = [], relationships = [], onRefresh, onRefreshApps, onImported = onRefresh, onFindPeople, onRefreshRelationships, views = PIPELINE_VIEWS }) {
+export default function PipelineTab({ apps, jobBoardApps = apps, contacts = [], interactions = [], relationships = [], onRefresh, onRefreshApps, onImported = onRefresh, onFindPeople, onRefreshRelationships, views = PIPELINE_VIEWS }) {
   const [view, setViewState] = useState('applications')
   // Job Boards holds pulled board results + search history in local state, so once
   // opened it stays mounted (hidden) instead of being thrown away on every switch.
@@ -39,7 +39,7 @@ export default function PipelineTab({ apps, contacts = [], interactions = [], re
       {view === 'sheet' && <ApplicationsSheet apps={apps} contacts={contacts} interactions={interactions} relationships={relationships} onRefresh={onRefresh} onRefreshApps={onRefreshApps} onFindPeople={onFindPeople} onRefreshRelationships={onRefreshRelationships} />}
       {boardsOpened && (
         <div hidden={view !== 'jobBoards'}>
-          <JobBoardsView apps={apps} onImported={onImported} />
+          <JobBoardsView apps={jobBoardApps} onImported={onImported} />
         </div>
       )}
     </div>

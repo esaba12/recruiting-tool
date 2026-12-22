@@ -20,12 +20,13 @@ describe('statusPush on an offer that was already recorded (follow-up mail)', ()
     // A deadline already past is the app's to show, not a push
     expect(followUp({ deadline: '2026-11-20' })).toBeNull()
   })
-  it('becomes a deadline reminder when the decision is 3 days out or less', () => {
-    expect(followUp({ deadline: '2026-11-30' })).toEqual({
+  it('alerts on a changed near deadline and leaves routine reminders to the digest', () => {
+    expect(followUp({ deadline: '2026-11-30' })).toBeNull()
+    expect(followUp({ deadline: '2026-11-30', deadlineChanged: true })).toEqual({
       title: '⏳ Offer deadline in 3d — Ramp · SWE Intern', message: 'Follow-up from Ramp. Decide by 2026-11-30.', priority: 'high', tags: ['hourglass'],
     })
-    expect(followUp({ deadline: '2026-11-28' })).toMatchObject({ title: '⏳ Offer deadline tomorrow — Ramp · SWE Intern', priority: 'urgent' })
-    expect(followUp({ deadline: '2026-11-27' })).toMatchObject({ title: '⏳ Offer deadline today — Ramp · SWE Intern', priority: 'urgent' })
+    expect(followUp({ deadline: '2026-11-28', deadlineChanged: true })).toMatchObject({ title: '⏳ Offer deadline tomorrow — Ramp · SWE Intern', priority: 'urgent' })
+    expect(followUp({ deadline: '2026-11-27', deadlineChanged: true })).toMatchObject({ title: '⏳ Offer deadline today — Ramp · SWE Intern', priority: 'urgent' })
   })
   it('says so when the follow-up sets or moves the deadline', () => {
     expect(followUp({ deadline: '2026-12-20', deadlineChanged: true })).toEqual({
@@ -153,7 +154,7 @@ describe('planPushes (the per-tick schedule)', () => {
   it('sends the digest once per slot, carrying the queue', () => {
     const plan = planPushes({ state: { queue: [update], sentSlots: {} }, newPushes: [], now: AT_MIDNIGHT, timeZone: TZ })
     expect(plan).toEqual({ action: 'digest', slot: 'midnight', slotKey: '2026-10-19_midnight', queue: [update] })
-    const again = planPushes({ state: { queue: [], sentSlots: { '2026-10-19_midnight': true } }, newPushes: [], now: AT_MIDNIGHT, timeZone: TZ })
+    const again = planPushes({ state: { queue: [], sentSlots: { '2026-10-19_midnight': true }, cycleStartedAt: null }, newPushes: [], now: AT_MIDNIGHT, timeZone: TZ })
     expect(again.action).toBe('none')
   })
   it('does nothing with nothing queued outside a digest hour', () => {
@@ -217,16 +218,27 @@ describe('awaitingReply (recap input, same rule as lib/attention.js)', () => {
 function fakeDb({ settings = {}, rows = {} } = {}) {
   const store = new Map(Object.entries(settings))
   const writes = []
+  const claimedAlerts = new Set()
   const db = {
     store, writes,
     from(table) {
       let key = null
+      let claim
       const b = {
         select: () => b, eq: (col, v) => { if (col === 'key') key = v; return b }, not: () => b, is: () => b,
         in: () => b, gte: () => b, lte: () => b, order: () => b,
         maybeSingle: async () => ({ data: table === 'user_settings' && store.has(key) ? { value: store.get(key) } : null }),
-        upsert: async (row) => { writes.push({ table, row }); if (table === 'user_settings') store.set(row.key, row.value); return { error: null } },
-        then: (res, rej) => Promise.resolve({ data: rows[table] || [] }).then(res, rej),
+        upsert: row => {
+          if (table === 'recruiting_alerts') {
+            claim = !claimedAlerts.has(row.alert_key) ? [{ alert_key: row.alert_key }] : []
+            claimedAlerts.add(row.alert_key)
+            return b
+          }
+          writes.push({ table, row })
+          if (table === 'user_settings') store.set(row.key, row.value)
+          return Promise.resolve({ error: null })
+        },
+        then: (res, rej) => Promise.resolve({ data: claim || rows[table] || [] }).then(res, rej),
       }
       return b
     },
@@ -242,6 +254,45 @@ describe('runUserPushes', () => {
     const db = fakeDb()
     expect(await runUserPushes(db, 'u1', [update], { now: AT_3PM, fetch: ok() })).toEqual({ skipped: 'no_topic' })
     expect(db.writes).toEqual([])
+  })
+
+  it('sends one offer alert across simultaneous passes, while allowing another role', async () => {
+    const db = fakeDb({ settings: { push_settings: { ntfyTopic: 'alex-rec', timeZone: TZ } } })
+    const fetch = ok()
+    const offer = { ...update, title: 'Palantir · FDSE offer', alertKey: 'offer:a1' }
+    await Promise.all([
+      runUserPushes(db, 'u1', [offer, offer], { now: AT_3PM, fetch }),
+      runUserPushes(db, 'u1', [offer], { now: AT_3PM, fetch }),
+    ])
+    expect(fetch).toHaveBeenCalledTimes(1)
+    await runUserPushes(db, 'u1', [offer, { ...offer, title: 'Palantir · SWE offer', alertKey: 'offer:a2' }], { now: AT_3PM, fetch })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(fetch.mock.calls[1][1].body).title).toBe('Palantir · SWE offer')
+  })
+
+  it('pauses recruiting pushes and sends a due onboarding reminder only once', async () => {
+    const db = fakeDb({ settings: {
+      push_settings: { ntfyTopic: 'alex-rec', timeZone: TZ },
+      recruiting_cycle: { startedAt: null, endedAt: '2026-10-15T12:00:00Z',
+        reminder: { id: 'reminder-1', text: 'Background check', dueDate: '2026-10-18' } },
+    } })
+    const fetch = ok()
+    await runUserPushes(db, 'u1', [update], { now: AT_11AM, fetch })
+    await runUserPushes(db, 'u1', [update], { now: AT_3PM, fetch })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(fetch.mock.calls[0][1].body).message).toBe('Background check')
+  })
+
+  it('drops held updates from a previous cycle when recruiting restarts', async () => {
+    const startedAt = '2026-10-18T17:00:00Z'
+    const db = fakeDb({ settings: {
+      push_settings: { ntfyTopic: 'alex-rec', timeZone: TZ },
+      push_state: { queue: [update], cycleStartedAt: null },
+      recruiting_cycle: { startedAt, endedAt: null },
+    } })
+    const fetch = ok()
+    await runUserPushes(db, 'u1', [update], { now: AT_3PM, fetch })
+    expect(fetch).not.toHaveBeenCalled()
   })
 
   it('sends an update in the afternoon and empties the queue', async () => {
@@ -267,7 +318,7 @@ describe('runUserPushes', () => {
     const body = JSON.parse(fetch.mock.calls[0][1].body).message
     expect(body).toContain('⏰ Open OAs\nRippling (SWE Intern) — due in 1d')
     expect(body).toContain('📬 Updates\n📞 Interview invite — Stripe')
-    expect(db.store.get('push_state')).toEqual({ queue: [], sentSlots: { '2026-10-19_midnight': true } })
+    expect(db.store.get('push_state')).toEqual({ queue: [], sentSlots: { '2026-10-19_midnight': true }, cycleStartedAt: null })
 
     await runUserPushes(db, 'u1', [], { now: AT_MIDNIGHT + 600000, fetch })
     expect(fetch).toHaveBeenCalledTimes(1)
@@ -277,7 +328,7 @@ describe('runUserPushes', () => {
     const db = fakeDb({ settings: { push_settings: { ntfyTopic: 'alex-rec', timeZone: TZ }, push_state: { queue: [update] } } })
     const fetch = vi.fn().mockRejectedValue(new Error('down'))
     await runUserPushes(db, 'u1', [], { now: AT_MIDNIGHT, fetch, sleep: async () => {} })
-    expect(db.store.get('push_state')).toEqual({ queue: [update], sentSlots: {} })
+    expect(db.store.get('push_state')).toEqual({ queue: [update], sentSlots: {}, cycleStartedAt: null })
   })
 })
 

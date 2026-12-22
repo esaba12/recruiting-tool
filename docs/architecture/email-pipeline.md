@@ -33,7 +33,13 @@ Cost: ~$0.001/email with Haiku (classification only runs once per thread-update,
 - deadline 0–3 days out (`OFFER_REMINDER_DAYS`, shared with `offerDigest`): `⏳ Offer deadline today/tomorrow/in Nd` (urgent ≤ 1 day, else high);
 - a new or moved deadline further out: `📅 Offer deadline set` (default);
 - anything else: no push. The application and Inbox rows are written exactly as before.
-Known gap: several follow-ups on the same near-deadline day each push a reminder (only one tick's pushes are combined). The Apps Script still pushes "Offer" on every follow-up until its triggers are off (CLAUDE.md → Known issues).
+Only a new offer or a changed decision deadline queues an update. The server claims each offer or deadline alert by application ID and date before delivery, including when it sends held updates inside a digest. This prevents duplicate alerts from overlapping runs. Delivery is at most once for claimed alerts if ntfy fails. Scheduled digests still surface upcoming deadlines.
+
+### End a recruiting cycle
+
+**Settings → Recruiting cycle → I’m done recruiting** pauses the server-side Gmail scan and recruiting pushes. The accepted offer is optional. A dated onboarding reminder can still appear on Today and send one push if ntfy is enabled. **Start a new cycle** resumes scanning from that time and shows a fresh Pipeline. Past cycles and all applications are available from the Pipeline selector.
+
+Apply the `recruiting_alerts` migration before deploying this code. The retired Apps Script runs on its own schedule and cannot see the app’s cycle setting. Before removing its timers, verify that the serverless scanner advances both connected mailboxes and that **Settings → Push notifications → Send test push** reaches the phone.
 
 ### Push reminders — ntfy.sh (shipped 2026-09-17)
 

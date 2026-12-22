@@ -13,7 +13,7 @@ vi.mock('../api/_lib/supabaseAdmin.js', () => {
         select: () => api,
         eq: (col, val) => { q.filters.push([col, val]); return api },
         order: () => api,
-        maybeSingle: async () => ({ data: null, error: null }),
+        maybeSingle: async () => ({ data: table === 'user_settings' && state.cycle ? { value: state.cycle } : null, error: null }),
         update: patch => { q.patch = patch; return api },
         or: expr => { q.or = expr; return api },
         upsert: (row, opts) => { state.upserts.push({ table, row, opts }); return api },
@@ -72,6 +72,7 @@ const scanMine = () => ({ method: 'POST', query: { action: 'scan-mine' }, header
 
 beforeEach(() => {
   state.user = { id: 'u1' }
+  state.cycle = null
   state.tokens = [
     { id: 1, user_id: 'u1', connected_email: 'me@x.com', last_scanned_at: null },
     { id: 2, user_id: 'u2', connected_email: 'other@x.com', last_scanned_at: null },
@@ -95,6 +96,15 @@ describe('POST /api/gmail?action=scan-mine', () => {
     expect(state.scanned).toEqual(['me@x.com'])
     expect(res.body.results).toEqual([expect.objectContaining({ email: 'me@x.com', scanned: 3 })])
     expect(state.updates[0].patch).toHaveProperty('last_scanned_at')
+  })
+
+  it('skips connected mailboxes after a cycle is ended', async () => {
+    state.cycle = { endedAt: '2026-12-18T12:00:00Z' }
+    const res = mockRes()
+    await handler(scanMine(), res)
+    expect(res.body.results).toEqual([{ email: 'me@x.com', skipped: 'cycle_ended' }])
+    expect(state.scanned).toEqual([])
+    expect(state.claims).toEqual([])
   })
 
   it('stamps last_scanned_at with when the scan began, so a long scan does not skip the next tick', async () => {
