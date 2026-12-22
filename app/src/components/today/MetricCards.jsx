@@ -48,7 +48,8 @@ export function PipelineCard({ apps }) {
 export function NetworkCard({ contacts }) {
   const chartTheme = useChartTheme()
   const data = Object.keys(STATUS_COLOR)
-    .map(status => ({ label: status, value: contacts.filter(c => c.status === status).length, color: chartTheme.status[status] }))
+    // The legend already shows a color dot, so drop the status's emoji prefix ('🟢 Warm' → 'Warm').
+    .map(status => ({ label: status.replace(/^[^\p{L}]+/u, ''), value: contacts.filter(c => c.status === status).length, color: chartTheme.status[status] }))
     .filter(d => d.value > 0)
   const warm = contacts.filter(c => c.status === '🟢 Warm' || c.status === '⭐ Champion').length
   return (
